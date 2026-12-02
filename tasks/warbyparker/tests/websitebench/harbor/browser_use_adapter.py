@@ -1573,6 +1573,31 @@ def _remaining_timeout(deadline: float) -> float:
     return remaining
 
 
+def _route_label(url: str) -> str:
+    parts = urllib.parse.urlsplit(url)
+    path = parts.path or "/"
+    if parts.query:
+        return f"{path}?{parts.query}"
+    return path
+
+
+def _normalized_url_without_fragment(url: str) -> tuple[str, str, str, str]:
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    netloc = parts.netloc.lower()
+    if scheme == "http" and netloc.endswith(":80"):
+        netloc = netloc[:-3]
+    elif scheme == "https" and netloc.endswith(":443"):
+        netloc = netloc[:-4]
+    return (scheme, netloc, parts.path or "/", parts.query)
+
+
+def _same_url_without_fragment(current_url: str, target_url: str) -> bool:
+    current = _normalized_url_without_fragment(current_url)
+    target = _normalized_url_without_fragment(target_url)
+    return current[0] in {"http", "https"} and current == target
+
+
 def _same_origin_url(current_url: str, target_url: str) -> bool:
     current = urllib.parse.urlsplit(current_url)
     target = urllib.parse.urlsplit(target_url)
@@ -2182,9 +2207,18 @@ def _committed_fallback_deadline(
 class _NetworkIdleDeadline(TimeoutError):
     """A bounded network-idle phase exceeded its action deadline."""
 
-    def __init__(self, phase: str) -> None:
-        super().__init__(f"network-idle {phase} deadline exceeded")
+    def __init__(
+        self,
+        phase: str,
+        message: str | None = None,
+        *,
+        committed_main_frame: bool = False,
+        committed_url: str = "",
+    ) -> None:
+        super().__init__(message or f"network-idle {phase} deadline exceeded")
         self.phase = phase
+        self.committed_main_frame = committed_main_frame
+        self.committed_url = committed_url
 
 
 async def _bounded_async(operation: Any, deadline: float, phase: str) -> Any:
@@ -2204,14 +2238,18 @@ async def _loaded_same_origin_document(
     page: Any,
     target_url: str,
     deadline: float,
+    *,
+    committed_main_frame: bool | None = None,
 ) -> bool:
-    """Match Playwright's committed same-origin DOM-loaded goto fallback."""
+    """Match Playwright's committed target-URL DOM-loaded goto fallback."""
 
+    if committed_main_frame is False:
+        return False
     try:
         current_url = await _bounded_async(page.get_url, deadline, "fallback-url")
     except Exception:
         return False
-    if not _same_origin_url(str(current_url), target_url):
+    if not _same_url_without_fragment(str(current_url), target_url):
         return False
     loaded_deadline = min(deadline, time.monotonic() + 5.0)
     while time.monotonic() < loaded_deadline:
@@ -2267,6 +2305,7 @@ async def _run_with_network_idle(
         "Network.requestWillBeSent",
         "Network.loadingFinished",
         "Network.loadingFailed",
+        "Page.frameNavigated",
     )
 
     await _bounded_async(lock.acquire, deadline, "lock")
@@ -2281,23 +2320,33 @@ async def _run_with_network_idle(
         pending: set[str] = set()
         saw_activity = False
         last_activity = 0.0
+        committed_main_frame = False
+        committed_url = ""
         changed = asyncio.Event()
 
         def handler_for(method: str) -> Any:
             async def handler(
                 event: Mapping[str, Any], event_session: Any = None
             ) -> None:
-                nonlocal last_activity, saw_activity
+                nonlocal last_activity, saw_activity, committed_main_frame, committed_url
                 if event_session == session_id:
-                    request_id = str(event.get("requestId") or "")
-                    if request_id:
-                        saw_activity = True
-                        if method == "Network.requestWillBeSent":
-                            pending.add(request_id)
-                        else:
-                            pending.discard(request_id)
-                        last_activity = time.monotonic()
-                        changed.set()
+                    if method == "Page.frameNavigated":
+                        frame = event.get("frame")
+                        if isinstance(frame, Mapping) and not frame.get("parentId"):
+                            committed_main_frame = True
+                            frame_url = frame.get("url")
+                            if isinstance(frame_url, str):
+                                committed_url = frame_url
+                    else:
+                        request_id = str(event.get("requestId") or "")
+                        if request_id:
+                            saw_activity = True
+                            if method == "Network.requestWillBeSent":
+                                pending.add(request_id)
+                            else:
+                                pending.discard(request_id)
+                            last_activity = time.monotonic()
+                            changed.set()
                 prior = prior_handlers[method]
                 if prior is not None:
                     result = prior(event, event_session)
@@ -2315,7 +2364,12 @@ async def _run_with_network_idle(
                 deadline,
                 "enable",
             )
-            result = await _bounded_async(operation, deadline, "operation")
+            try:
+                result = await _bounded_async(operation, deadline, "operation")
+            except _NetworkIdleDeadline as exc:
+                exc.committed_main_frame = committed_main_frame
+                exc.committed_url = committed_url
+                raise
             await asyncio.sleep(0)
 
             # A page whose network-idle lifecycle was already reached should
@@ -2335,7 +2389,11 @@ async def _run_with_network_idle(
                 if not pending and now - last_activity >= _NETWORK_IDLE_SECONDS:
                     return result
                 if now >= deadline:
-                    raise _NetworkIdleDeadline("idle")
+                    raise _NetworkIdleDeadline(
+                        "idle",
+                        committed_main_frame=committed_main_frame,
+                        committed_url=committed_url,
+                    )
                 wake_at = deadline
                 if not pending:
                     wake_at = min(
@@ -2628,14 +2686,20 @@ async def _render_on_target(
             # subresource never completes.  ``fulfilled`` is the render's own
             # extra condition -- the DOM is only the capture's DOM if the
             # interceptor actually answered this navigation with it.
-            if (
-                exc.phase not in {"operation", "idle"}
-                or not fulfilled
-                or not await _loaded_same_origin_document(
-                    page, url, _committed_fallback_deadline(case_deadline, action)
-                )
-            ):
+            if exc.phase not in {"operation", "idle"} or not fulfilled:
                 raise
+            if not await _loaded_same_origin_document(
+                page,
+                url,
+                _committed_fallback_deadline(case_deadline, action),
+                committed_main_frame=exc.committed_main_frame,
+            ):
+                raise _NetworkIdleDeadline(
+                    exc.phase,
+                    f"navigation timeout for {_route_label(url)}",
+                    committed_main_frame=exc.committed_main_frame,
+                    committed_url=exc.committed_url,
+                ) from exc
             settled = False
         raise_interception_failure()
         # Playwright reads the DOM back after its own fallback with what the
@@ -2786,15 +2850,23 @@ async def _run(payload: Mapping[str, Any]) -> dict[str, Any]:
                         action_deadline,
                     )
                 except _NetworkIdleDeadline as exc:
+                    if exc.phase not in {"operation", "idle"}:
+                        raise
                     fallback_deadline = _committed_fallback_deadline(
                         deadline, action
                     )
-                    if exc.phase not in {"operation", "idle"} or not await (
-                        _loaded_same_origin_document(
-                            page, target_url, fallback_deadline
-                        )
+                    if not await _loaded_same_origin_document(
+                        page,
+                        target_url,
+                        fallback_deadline,
+                        committed_main_frame=exc.committed_main_frame,
                     ):
-                        raise
+                        raise _NetworkIdleDeadline(
+                            exc.phase,
+                            f"navigation timeout for {_route_label(target_url)}",
+                            committed_main_frame=exc.committed_main_frame,
+                            committed_url=exc.committed_url,
+                        ) from exc
             elif op == "reload":
                 action_deadline = _bounded_action_deadline(deadline, action)
                 reload_url = await page.get_url()
@@ -2806,15 +2878,23 @@ async def _run(payload: Mapping[str, Any]) -> dict[str, Any]:
                         action_deadline,
                     )
                 except _NetworkIdleDeadline as exc:
+                    if exc.phase not in {"operation", "idle"}:
+                        raise
                     fallback_deadline = _committed_fallback_deadline(
                         deadline, action
                     )
-                    if exc.phase not in {"operation", "idle"} or not await (
-                        _loaded_same_origin_document(
-                            page, reload_url, fallback_deadline
-                        )
+                    if not await _loaded_same_origin_document(
+                        page,
+                        reload_url,
+                        fallback_deadline,
+                        committed_main_frame=exc.committed_main_frame,
                     ):
-                        raise
+                        raise _NetworkIdleDeadline(
+                            exc.phase,
+                            f"navigation timeout for {_route_label(reload_url)}",
+                            committed_main_frame=exc.committed_main_frame,
+                            committed_url=exc.committed_url,
+                        ) from exc
                 await _wait_ready(page, action_deadline)
             elif op in {"click", "fill", "type", "select", "press"}:
                 before_navigation = (
@@ -3064,13 +3144,23 @@ async def _run(payload: Mapping[str, Any]) -> dict[str, Any]:
                         action_deadline,
                     )
                 except _NetworkIdleDeadline as exc:
+                    if exc.phase not in {"operation", "idle"}:
+                        raise
                     fallback_deadline = _committed_fallback_deadline(
                         deadline, action
                     )
-                    if exc.phase not in {"operation", "idle"} or not await (
-                        _loaded_same_origin_document(page, base_url, fallback_deadline)
+                    if not await _loaded_same_origin_document(
+                        page,
+                        base_url,
+                        fallback_deadline,
+                        committed_main_frame=exc.committed_main_frame,
                     ):
-                        raise
+                        raise _NetworkIdleDeadline(
+                            exc.phase,
+                            f"navigation timeout for {_route_label(base_url)}",
+                            committed_main_frame=exc.committed_main_frame,
+                            committed_url=exc.committed_url,
+                        ) from exc
             else:
                 raise RuntimeError(f"operation outside closed adapter: {op}")
 
