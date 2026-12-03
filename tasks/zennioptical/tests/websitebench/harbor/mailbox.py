@@ -43,6 +43,7 @@ import time
 import urllib.parse
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from email.message import EmailMessage
 from email.policy import default
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -50,6 +51,11 @@ from typing import Any
 
 
 _NAMESPACE = re.compile(r"^[a-zA-Z0-9._-]{1,160}$")
+_RFC3339 = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2})(?:\.(\d+))?([Zz]|[+-]\d{2}:\d{2})?$"
+)
+_UTC_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_UNSET: Any = object()
 _OTP = re.compile(r"(?<!\d)(\d{4,8})(?!\d)")
 _MAX_MESSAGE_BYTES = 1024 * 1024
 _MAX_MESSAGES_PER_NAMESPACE = 32
@@ -121,6 +127,33 @@ class MailInfrastructureUnavailable(MailpitInfrastructureError):
 
 class MailboxCapacityError(RuntimeError):
     """A namespace exhausted its fixed message or submitted-byte quota."""
+
+
+def _created_sort_key(value: Any) -> tuple[int, int, int]:
+    """Parse a Mailpit RFC3339/RFC3339Nano timestamp into a UTC sort key."""
+
+    if not isinstance(value, str):
+        return (1, 0, 0)
+    match = _RFC3339.fullmatch(value.strip())
+    if match is None:
+        return (1, 0, 0)
+    base, fraction, tz = match.groups()
+    iso = base.replace(" ", "T").replace("t", "T") + (
+        "+00:00" if tz in {None, "Z", "z"} else tz
+    )
+    try:
+        dt = datetime.fromisoformat(iso).astimezone(timezone.utc)
+    except ValueError:
+        return (1, 0, 0)
+    seconds = int((dt - _UTC_EPOCH).total_seconds())
+    nanos = int(fraction[:9].ljust(9, "0")) if fraction else 0
+    return (0, seconds, nanos)
+
+
+def _message_sort_key(item: Mapping[str, Any]) -> tuple[int, int, int, str]:
+    missing, seconds, nanos = _created_sort_key(item.get("created"))
+    tie = "" if missing else str(item.get("mailpit_id", item.get("id", "")))
+    return (missing, seconds, nanos, tie)
 
 
 class _UnixHTTPConnection(http.client.HTTPConnection):
@@ -369,23 +402,28 @@ class MailpitClient:
                 *(attachments if isinstance(attachments, list) else []),
                 *(inline if isinstance(inline, list) else []),
             ]
+            raw_created = summary.get("Created")
+            if not isinstance(raw_created, str) or not raw_created:
+                detail_created = detail.get("Created")
+                raw_created = detail_created if isinstance(detail_created, str) else ""
+            text = str(detail.get("Text", ""))
+            match = _OTP.search(text)
             values.append(
                 {
+                    "id": identifier,
                     "mailpit_id": identifier,
+                    "created": raw_created,
                     "envelope_from": str(sender.get("Address", sender.get("Email", "")))
                     if isinstance(sender, dict)
                     else "",
                     "recipients": detailed_recipients,
                     "subject": str(detail.get("Subject", "")),
-                    "text": str(detail.get("Text", "")),
+                    "text": text,
+                    "otp": match.group(1) if match else None,
                     "attachments": metadata,
                     "stored_bytes": int(detail.get("Size", 0)),
                 }
             )
-        for index, item in enumerate(values, 1):
-            item["id"] = index
-            match = _OTP.search(str(item["text"]))
-            item["otp"] = match.group(1) if match else None
         return values
 
 
@@ -545,9 +583,9 @@ class MailAccountBroker:
         for target in targets:
             for message in self.client.messages(tag=account.tag, recipient=target):
                 combined[str(message["mailpit_id"])] = message
-        values = list(combined.values())
-        for index, item in enumerate(values, 1):
-            item["id"] = index
+        values = sorted(combined.values(), key=_message_sort_key)
+        for item in values:
+            item["id"] = str(item.get("mailpit_id") or item.get("id") or "")
         return values
 
     def seal(self, account_id: str) -> None:
@@ -778,10 +816,13 @@ def redact_evidence(value: Any) -> Any:
 @dataclass
 class MailboxStore:
     mailpit_client: MailpitClient
+    max_messages_per_namespace: int | None = _MAX_MESSAGES_PER_NAMESPACE
+    max_stored_bytes_per_namespace: int | None = _MAX_STORED_BYTES_PER_NAMESPACE
     _capabilities: dict[str, str] = field(default_factory=dict)
     _idempotency: dict[tuple[str, str], str] = field(default_factory=dict)
     _namespace_message_counts: dict[str, int] = field(default_factory=dict)
     _namespace_stored_bytes: dict[str, int] = field(default_factory=dict)
+    _namespace_capacity_reached: set[str] = field(default_factory=set)
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _broker: MailAccountBroker = field(init=False)
     _accounts: dict[str, MailAccount] = field(default_factory=dict, init=False)
@@ -839,6 +880,7 @@ class MailboxStore:
             account = self._accounts.get(namespace)
             self._namespace_message_counts.pop(namespace, None)
             self._namespace_stored_bytes.pop(namespace, None)
+            self._namespace_capacity_reached.discard(namespace)
             self._idempotency = {
                 identity: provider_id
                 for identity, provider_id in self._idempotency.items()
@@ -856,6 +898,7 @@ class MailboxStore:
             self._accounts.clear()
             self._namespace_message_counts.clear()
             self._namespace_stored_bytes.clear()
+            self._namespace_capacity_reached.clear()
             self._idempotency.clear()
         for account in accounts:
             if account.state != "destroyed":
@@ -886,9 +929,16 @@ class MailboxStore:
             message_count = self._namespace_message_counts.get(namespace, 0)
             stored_bytes = self._namespace_stored_bytes.get(namespace, 0)
             if (
-                message_count >= _MAX_MESSAGES_PER_NAMESPACE
-                or stored_bytes + len(wire) > _MAX_STORED_BYTES_PER_NAMESPACE
+                (
+                    self.max_messages_per_namespace is not None
+                    and message_count >= self.max_messages_per_namespace
+                )
+                or (
+                    self.max_stored_bytes_per_namespace is not None
+                    and stored_bytes + len(wire) > self.max_stored_bytes_per_namespace
+                )
             ):
+                self._namespace_capacity_reached.add(namespace)
                 raise MailboxCapacityError("mailbox namespace capacity exceeded")
             # Keep the lock across the final hop so concurrent requests with
             # one idempotency key cannot manufacture two accepted messages.
@@ -987,6 +1037,24 @@ class MailboxStore:
             raw=message.as_bytes(),
         )
 
+    def capacity_reached(self, namespace: str) -> bool:
+        with self._lock:
+            if namespace in self._namespace_capacity_reached:
+                return True
+            if (
+                self.max_messages_per_namespace is not None
+                and self._namespace_message_counts.get(namespace, 0)
+                >= self.max_messages_per_namespace
+            ):
+                return True
+            if (
+                self.max_stored_bytes_per_namespace is not None
+                and self._namespace_stored_bytes.get(namespace, 0)
+                >= self.max_stored_bytes_per_namespace
+            ):
+                return True
+            return False
+
     def messages(
         self, namespace: str, recipient: str | None = None
     ) -> list[dict[str, Any]]:
@@ -1016,6 +1084,8 @@ _INBOX_STYLE = (
     ".msg h2{font-size:16px;margin:0 0 4px}"
     ".meta{color:#57606a;font-size:13px;margin:0}"
     ".empty{color:#57606a}"
+    ".notice{background:#fff8c5;border:1px solid #d4a72c;border-radius:8px;"
+    "color:#4d2d00;padding:12px 16px;margin:0 0 16px}"
     "pre{white-space:pre-wrap;word-break:break-word;background:#f6f8fa;"
     "border-radius:6px;padding:12px;margin:12px 0 0}"
 )
@@ -1038,7 +1108,12 @@ def _recipients(message: dict[str, Any]) -> str:
     return ", ".join(str(item) for item in message.get("recipients", []))
 
 
-def render_inbox(messages: list[dict[str, Any]], *, base_path: str = "") -> bytes:
+def render_inbox(
+    messages: list[dict[str, Any]],
+    *,
+    base_path: str = "",
+    capacity_reached: bool = False,
+) -> bytes:
     """The message list an agent reads in a browser.
 
     The extracted ``otp`` is deliberately absent: an agent should read the code
@@ -1046,6 +1121,13 @@ def render_inbox(messages: list[dict[str, Any]], *, base_path: str = "") -> byte
     convenience on the JSON API.
     """
 
+    notice = (
+        "<p class=notice id=inbox-capacity-notice>"
+        "Mailbox capacity has been reached; newer messages cannot be delivered."
+        "</p>"
+        if capacity_reached
+        else ""
+    )
     if not messages:
         body = (
             "<p class=empty id=inbox-empty>No messages yet. Mail sent to this "
@@ -1054,16 +1136,18 @@ def render_inbox(messages: list[dict[str, Any]], *, base_path: str = "") -> byte
     else:
         body = "".join(
             "<article class=msg>"
-            f'<h2><a href="{html.escape(base_path)}/messages/{int(item["id"])}">'
+            f'<h2><a href="{html.escape(base_path)}/messages/'
+            f'{html.escape(urllib.parse.quote(str(item["id"]), safe=""))}'
+            '">'
             f"{html.escape(str(item.get('subject', '')))}</a></h2>"
             f"<p class=meta>From {html.escape(str(item.get('envelope_from', '')))}"
             f" &middot; To {html.escape(_recipients(item))}"
-            f" &middot; Message {int(item['id'])}</p>"
+            f" &middot; Message {html.escape(str(item['id']))}</p>"
             "</article>"
             for item in messages
         )
     refresh = f'<p><a href="{html.escape(base_path)}" id=inbox-refresh>Refresh</a></p>'
-    return _document("Inbox", body + refresh)
+    return _document("Inbox", notice + body + refresh)
 
 
 def render_message(message: dict[str, Any], *, base_path: str = "") -> bytes:
@@ -1367,7 +1451,9 @@ def _http_handler(
                     self._json(503, {"error": "mailpit_unavailable"})
                     return
                 body = render_inbox(
-                    messages, base_path=f"/inbox/{urllib.parse.quote(namespace)}"
+                    messages,
+                    base_path=f"/inbox/{urllib.parse.quote(namespace)}",
+                    capacity_reached=store.capacity_reached(namespace),
                 )
                 self._html(200, body)
                 return
@@ -1770,18 +1856,21 @@ def _inbox_handler(
             if len(parts) == 2:
                 self._send(
                     200,
-                    render_inbox(values, base_path=inbox_path),
+                    render_inbox(
+                        values,
+                        base_path=inbox_path,
+                        capacity_reached=store.capacity_reached(namespace),
+                    ),
                     "text/html; charset=utf-8",
                 )
                 return
             if len(parts) == 4 and parts[2] == "messages":
-                try:
-                    identifier = int(parts[3])
-                except ValueError:
+                identifier = parts[3]
+                if not identifier:
                     self._not_found()
                     return
                 for item in values:
-                    if int(item["id"]) == identifier:
+                    if str(item.get("id", "")) == identifier:
                         self._send(
                             200,
                             render_message(item, base_path=inbox_path),
@@ -1811,8 +1900,23 @@ class LocalMailboxSidecar:
         inbox_token: str | None = None,
         bootstrap: "_Bootstrap | None" = None,
         mailpit_client: MailpitClient,
+        max_messages_per_namespace: int | None = _UNSET,
+        max_stored_bytes_per_namespace: int | None = _UNSET,
     ) -> None:
-        self.store = MailboxStore(mailpit_client=mailpit_client)
+        is_agent_inbox = inbox_namespace is not None or inbox_token is not None
+        if max_messages_per_namespace is _UNSET:
+            max_messages_per_namespace = (
+                None if is_agent_inbox else _MAX_MESSAGES_PER_NAMESPACE
+            )
+        if max_stored_bytes_per_namespace is _UNSET:
+            max_stored_bytes_per_namespace = (
+                None if is_agent_inbox else _MAX_STORED_BYTES_PER_NAMESPACE
+            )
+        self.store = MailboxStore(
+            mailpit_client=mailpit_client,
+            max_messages_per_namespace=max_messages_per_namespace,
+            max_stored_bytes_per_namespace=max_stored_bytes_per_namespace,
+        )
         self._bootstrap = _BootstrapSlot(bootstrap)
         self.smtp = _SmtpServer((bind_host, smtp_port), self.store)
         self.http = _HttpServer(
