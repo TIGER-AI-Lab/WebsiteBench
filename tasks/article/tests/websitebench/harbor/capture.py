@@ -268,6 +268,31 @@ def _is_transient_reference_error(error: BaseException) -> bool:
     return any(marker.casefold() in rendered for marker in _TRANSIENT_REFERENCE_ERRORS)
 
 
+def _route_label(url: str) -> str:
+    parts = urllib.parse.urlsplit(url)
+    path = parts.path or "/"
+    if parts.query:
+        return f"{path}?{parts.query}"
+    return path
+
+
+def _normalized_url_without_fragment(url: str) -> tuple[str, str, str, str]:
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    netloc = parts.netloc.lower()
+    if scheme == "http" and netloc.endswith(":80"):
+        netloc = netloc[:-3]
+    elif scheme == "https" and netloc.endswith(":443"):
+        netloc = netloc[:-4]
+    return (scheme, netloc, parts.path or "/", parts.query)
+
+
+def _same_url_without_fragment(current_url: str, target_url: str) -> bool:
+    current = _normalized_url_without_fragment(current_url)
+    target = _normalized_url_without_fragment(target_url)
+    return current[0] in {"http", "https"} and current == target
+
+
 def _loaded_same_origin_document_after_goto_timeout(
     page: Any,
     target_url: str,
@@ -275,23 +300,18 @@ def _loaded_same_origin_document_after_goto_timeout(
     *,
     deadline: float | None,
     timeout_ms: int,
+    committed: bool | None = None,
 ) -> bool:
-    """Accept a committed same-origin document when only networkidle timed out."""
+    """Accept a committed target-URL document when only networkidle timed out."""
 
     rendered = f"{type(error).__name__}: {error}".casefold()
     if "page.goto: timeout" not in rendered:
         return False
-    current_url = getattr(page, "url", "")
-    if not isinstance(current_url, str):
+    if committed is False:
         return False
-    current = urllib.parse.urlsplit(current_url)
-    target = urllib.parse.urlsplit(target_url)
-    if (
-        current.scheme.lower(),
-        current.netloc.lower(),
-    ) != (
-        target.scheme.lower(),
-        target.netloc.lower(),
+    current_url = getattr(page, "url", "")
+    if not isinstance(current_url, str) or not _same_url_without_fragment(
+        current_url, target_url
     ):
         return False
     try:
@@ -302,6 +322,78 @@ def _loaded_same_origin_document_after_goto_timeout(
     except Exception:
         return False
     return True
+
+
+def _goto_reference_page(
+    page: Any,
+    url: str,
+    *,
+    deadline: float | None,
+    timeout_ms: int,
+) -> None:
+    """Navigate the reference page and reject uncommitted goto timeouts."""
+
+    on = getattr(page, "on", None)
+    remove_listener = getattr(page, "remove_listener", None)
+    main_frame = getattr(page, "main_frame", None)
+    track_navigation = callable(on) and callable(remove_listener)
+
+    for goto_attempt in range(2):
+        committed_main_frame = False
+
+        def _on_frame_navigated(frame: Any) -> None:
+            nonlocal committed_main_frame
+            if main_frame is not None:
+                if frame != main_frame:
+                    return
+            elif getattr(frame, "parent_frame", None) is not None:
+                return
+            committed_main_frame = True
+
+        if track_navigation:
+            on("framenavigated", _on_frame_navigated)
+        try:
+            page.goto(
+                url,
+                wait_until="networkidle",
+                timeout=_remaining_timeout(deadline, timeout_ms),
+            )
+            return
+        except Exception as exc:
+            if _loaded_same_origin_document_after_goto_timeout(
+                page,
+                url,
+                exc,
+                deadline=deadline,
+                timeout_ms=timeout_ms,
+                committed=committed_main_frame if track_navigation else None,
+            ):
+                return
+            rendered = f"{type(exc).__name__}: {exc}".casefold()
+            if "page.goto: timeout" in rendered and (
+                goto_attempt > 0
+                or (deadline is not None and time.monotonic() >= deadline)
+            ):
+                raise ReferenceObservationError(
+                    f"navigation timeout for {_route_label(url)}: {exc}"
+                ) from exc
+            if goto_attempt > 0 or not _is_transient_reference_error(exc):
+                raise
+            try:
+                page.wait_for_load_state(
+                    "networkidle",
+                    timeout=_remaining_timeout(deadline, min(timeout_ms, 5000)),
+                )
+            except Exception:
+                pass
+            time.sleep(0.05)
+        finally:
+            if track_navigation:
+                try:
+                    remove_listener("framenavigated", _on_frame_navigated)
+                except Exception:
+                    pass
+    raise AssertionError("unreachable")
 
 
 def _open_capture_mailbox(
@@ -686,37 +778,12 @@ def _run_actions(
         if operation == "goto":
             path = str(_interpolate(action.get("path", "/"), captures))
             url = _target_url(current_base, path)
-            for goto_attempt in range(2):
-                try:
-                    current_page.goto(
-                        url,
-                        wait_until="networkidle",
-                        timeout=_remaining_timeout(
-                            deadline, int(action.get("timeout_ms", 30000))
-                        ),
-                    )
-                    break
-                except Exception as exc:
-                    if _loaded_same_origin_document_after_goto_timeout(
-                        current_page,
-                        url,
-                        exc,
-                        deadline=deadline,
-                        timeout_ms=timeout,
-                    ):
-                        break
-                    if goto_attempt > 0 or not _is_transient_reference_error(exc):
-                        raise
-                    try:
-                        current_page.wait_for_load_state(
-                            "networkidle",
-                            timeout=_remaining_timeout(deadline, min(timeout, 5000)),
-                        )
-                    except Exception:
-                        pass
-                    time.sleep(0.05)
-            else:
-                raise AssertionError("unreachable")
+            _goto_reference_page(
+                current_page,
+                url,
+                deadline=deadline,
+                timeout_ms=int(action.get("timeout_ms", 30000)),
+            )
         elif operation == "click":
             if target is None:
                 raise ReferenceObservationError("click requires selector")
@@ -1679,38 +1746,12 @@ def _capture_observations(
                     url = urllib.parse.urljoin(
                         checkpoint_base_url.rstrip("/") + "/", route.lstrip("/")
                     )
-                    for goto_attempt in range(2):
-                        try:
-                            page.goto(
-                                url,
-                                wait_until="networkidle",
-                                timeout=_remaining_timeout(deadline, 30_000),
-                            )
-                            break
-                        except Exception as exc:
-                            if _loaded_same_origin_document_after_goto_timeout(
-                                page,
-                                url,
-                                exc,
-                                deadline=deadline,
-                                timeout_ms=30_000,
-                            ):
-                                break
-                            if (
-                                goto_attempt > 0
-                                or not _is_transient_reference_error(exc)
-                            ):
-                                raise
-                            try:
-                                page.wait_for_load_state(
-                                    "networkidle",
-                                    timeout=_remaining_timeout(deadline, 5_000),
-                                )
-                            except Exception:
-                                pass
-                            time.sleep(0.05)
-                    else:
-                        raise AssertionError("unreachable")
+                    _goto_reference_page(
+                        page,
+                        url,
+                        deadline=deadline,
+                        timeout_ms=30_000,
+                    )
                     page, _ = _run_actions(
                         page,
                         checkpoint_actions,

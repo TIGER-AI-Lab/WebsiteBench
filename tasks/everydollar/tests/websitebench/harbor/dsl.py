@@ -224,6 +224,31 @@ def _remaining_timeout(deadline: float | None, requested_ms: int) -> int:
     return max(1, min(requested_ms, remaining_ms))
 
 
+def _route_label(url: str) -> str:
+    parts = urllib.parse.urlsplit(url)
+    path = parts.path or "/"
+    if parts.query:
+        return f"{path}?{parts.query}"
+    return path
+
+
+def _normalized_url_without_fragment(url: str) -> tuple[str, str, str, str]:
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    netloc = parts.netloc.lower()
+    if scheme == "http" and netloc.endswith(":80"):
+        netloc = netloc[:-3]
+    elif scheme == "https" and netloc.endswith(":443"):
+        netloc = netloc[:-4]
+    return (scheme, netloc, parts.path or "/", parts.query)
+
+
+def _same_url_without_fragment(current_url: str, target_url: str) -> bool:
+    current = _normalized_url_without_fragment(current_url)
+    target = _normalized_url_without_fragment(target_url)
+    return current[0] in {"http", "https"} and current == target
+
+
 def _goto_networkidle_or_loaded(
     page: Any,
     url: str,
@@ -233,7 +258,25 @@ def _goto_networkidle_or_loaded(
 ) -> None:
     """Navigate fully with one retry for transport-only browser failures."""
 
+    on = getattr(page, "on", None)
+    remove_listener = getattr(page, "remove_listener", None)
+    main_frame = getattr(page, "main_frame", None)
+    track_navigation = callable(on) and callable(remove_listener)
+
     for attempt in range(2):
+        committed_main_frame = False
+
+        def _on_frame_navigated(frame: Any) -> None:
+            nonlocal committed_main_frame
+            if main_frame is not None:
+                if frame != main_frame:
+                    return
+            elif getattr(frame, "parent_frame", None) is not None:
+                return
+            committed_main_frame = True
+
+        if track_navigation:
+            on("framenavigated", _on_frame_navigated)
         try:
             page.goto(
                 url,
@@ -245,31 +288,38 @@ def _goto_networkidle_or_loaded(
             rendered = f"{type(exc).__name__}: {exc}".casefold()
             if "page.goto: timeout" in rendered:
                 current_url = getattr(page, "url", "")
-                if isinstance(current_url, str):
-                    current = urllib.parse.urlsplit(current_url)
-                    target = urllib.parse.urlsplit(url)
-                    if (
-                        current.scheme.lower(),
-                        current.netloc.lower(),
-                    ) == (
-                        target.scheme.lower(),
-                        target.netloc.lower(),
-                    ):
-                        try:
-                            page.wait_for_load_state(
-                                "domcontentloaded",
-                                timeout=_remaining_timeout(
-                                    deadline, min(timeout_ms, 5000)
-                                ),
-                            )
-                            return
-                        except Exception:
-                            pass
+                if (
+                    (not track_navigation or committed_main_frame)
+                    and isinstance(current_url, str)
+                    and _same_url_without_fragment(current_url, url)
+                ):
+                    try:
+                        page.wait_for_load_state(
+                            "domcontentloaded",
+                            timeout=_remaining_timeout(
+                                deadline, min(timeout_ms, 5000)
+                            ),
+                        )
+                        return
+                    except Exception:
+                        pass
+                if attempt > 0 or (
+                    deadline is not None and time.monotonic() >= deadline
+                ):
+                    raise DslExecutionError(
+                        f"navigation timeout for {_route_label(url)}: {exc}"
+                    ) from exc
             if attempt > 0 or not any(
                 marker in rendered for marker in _TRANSIENT_GOTO_ERRORS
             ):
                 raise
             time.sleep(0.05)
+        finally:
+            if track_navigation:
+                try:
+                    remove_listener("framenavigated", _on_frame_navigated)
+                except Exception:
+                    pass
     raise AssertionError("unreachable")
 
 
