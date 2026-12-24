@@ -343,8 +343,6 @@ def quarantine_artifact(source: Path | str, destination: Path | str) -> Path:
                     target.open("xb") as target_handle,
                 ):
                     shutil.copyfileobj(source_handle, target_handle, length=1024 * 1024)
-                    target_handle.flush()
-                    os.fsync(target_handle.fileno())
                 target.chmod(stat.S_IMODE(metadata.st_mode))
         validate_artifact_tree(destination_root)
     except BaseException:
@@ -581,6 +579,121 @@ def tree_digest(root: Path | str) -> str:
     return digest.hexdigest()
 
 
+_FROZEN_TREE_MANIFESTS: dict[
+    tuple[Path, str],
+    tuple[tuple[str, str, int, int, int, int, int, int], ...],
+] = {}
+
+
+def _tree_manifest(
+    root: Path,
+    *,
+    require_read_only: bool = False,
+) -> tuple[tuple[str, str, int, int, int, int, int, int], ...]:
+    """Return a validated stat-only manifest for ``root`` and all descendants."""
+
+    resolved = root.resolve(strict=True)
+    root_stat = resolved.lstat()
+    if not stat.S_ISDIR(root_stat.st_mode):
+        raise CompilerSandboxError("candidate artifact root must be a directory")
+    root_mode = stat.S_IMODE(root_stat.st_mode)
+    if require_read_only and (root_mode & 0o222):
+        raise CompilerSandboxError("compiled build tree changed after freezing")
+    records: list[tuple[str, str, int, int, int, int, int, int]] = [
+        (
+            ".",
+            "d",
+            root_mode,
+            0,
+            root_stat.st_mtime_ns,
+            root_stat.st_ctime_ns,
+            root_stat.st_ino,
+            root_stat.st_dev,
+        )
+    ]
+    for path, metadata in _tree_entries(resolved):
+        try:
+            relative = path.relative_to(resolved)
+        except ValueError as exc:  # defensive: scandir paths must remain below root
+            raise CompilerSandboxError(f"artifact path escapes root: {path}") from exc
+        if not relative.parts or any(
+            part in {"", ".", ".."} for part in relative.parts
+        ):
+            raise CompilerSandboxError(f"unsafe artifact path: {relative}")
+        if stat.S_ISLNK(metadata.st_mode):
+            raise CompilerSandboxError(f"symbolic links are forbidden: {relative}")
+        mode = stat.S_IMODE(metadata.st_mode)
+        if require_read_only and (mode & 0o222):
+            raise CompilerSandboxError("compiled build tree changed after freezing")
+        if stat.S_ISREG(metadata.st_mode):
+            if metadata.st_nlink != 1:
+                raise CompilerSandboxError(
+                    f"hard-linked files are forbidden: {relative}"
+                )
+            records.append(
+                (
+                    relative.as_posix(),
+                    "f",
+                    mode,
+                    metadata.st_size,
+                    metadata.st_mtime_ns,
+                    metadata.st_ctime_ns,
+                    metadata.st_ino,
+                    metadata.st_dev,
+                )
+            )
+        elif stat.S_ISDIR(metadata.st_mode):
+            records.append(
+                (
+                    relative.as_posix(),
+                    "d",
+                    mode,
+                    0,
+                    metadata.st_mtime_ns,
+                    metadata.st_ctime_ns,
+                    metadata.st_ino,
+                    metadata.st_dev,
+                )
+            )
+        else:
+            raise CompilerSandboxError(f"special files are forbidden: {relative}")
+    return tuple(records)
+
+
+def _record_frozen_manifest(
+    root: Path,
+    digest: str,
+    manifest: tuple[tuple[str, str, int, int, int, int, int, int], ...],
+) -> None:
+    for key in [key for key in _FROZEN_TREE_MANIFESTS if key[0] == root]:
+        _FROZEN_TREE_MANIFESTS.pop(key, None)
+    _FROZEN_TREE_MANIFESTS[(root, digest)] = manifest
+
+
+def _verify_frozen_build(build: Path, expected_tree_sha256: str | None) -> None:
+    """Verify build tree integrity without re-hashing every file on each start."""
+
+    if expected_tree_sha256 is None:
+        validate_artifact_tree(build)
+        return
+    if expected_tree_sha256 == "":
+        raise CompilerSandboxError("compiled build hash is unavailable")
+    cached = _FROZEN_TREE_MANIFESTS.get((build, expected_tree_sha256))
+    if cached is not None:
+        current = _tree_manifest(build, require_read_only=True)
+        if current != cached:
+            raise CompilerSandboxError("compiled build tree changed after freezing")
+        return
+    current_digest = tree_digest(build)
+    if current_digest == "":  # pragma: no cover - digest is never empty
+        raise CompilerSandboxError("compiled build hash is unavailable")
+    if current_digest != expected_tree_sha256:
+        raise CompilerSandboxError("compiled build tree changed after freezing")
+    manifest = _tree_manifest(build)
+    if all((entry[2] & 0o222) == 0 for entry in manifest):
+        _record_frozen_manifest(build, current_digest, manifest)
+
+
 def freeze_build_tree(root: Path | str) -> str:
     resolved = Path(root).resolve(strict=True)
     validate_artifact_tree(resolved)
@@ -593,7 +706,9 @@ def freeze_build_tree(root: Path | str) -> str:
         if stat.S_ISDIR(metadata.st_mode):
             path.chmod(0o555)
     resolved.chmod(0o555)
-    return tree_digest(resolved)
+    digest = tree_digest(resolved)
+    _record_frozen_manifest(resolved, digest, _tree_manifest(resolved))
+    return digest
 
 
 def compile_candidate(
@@ -875,14 +990,7 @@ class ExecutableRuntime:
             if not 1 <= connect_port <= 65535 or connect_port == self.port:
                 raise CompilerSandboxError("candidate mailbox connect port is invalid")
         build = self.build_root.resolve(strict=True)
-        current_digest = tree_digest(build)
-        if current_digest == "":  # pragma: no cover - digest is never empty
-            raise CompilerSandboxError("compiled build hash is unavailable")
-        if (
-            self.expected_tree_sha256 is not None
-            and current_digest != self.expected_tree_sha256
-        ):
-            raise CompilerSandboxError("compiled build tree changed after freezing")
+        _verify_frozen_build(build, self.expected_tree_sha256)
         executable = build / EXECUTABLE_ENTRYPOINT
         metadata = executable.lstat()
         if not stat.S_ISREG(metadata.st_mode) or not metadata.st_mode & 0o111:
