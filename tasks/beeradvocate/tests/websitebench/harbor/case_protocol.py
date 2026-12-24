@@ -23,6 +23,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import tempfile
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -4090,6 +4091,22 @@ def _fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
+LIVE_STREAM_ARTIFACTS = frozenset({"progress.jsonl", "partial-case-results.jsonl"})
+
+
+class TerminationRequested(BaseException):
+    """Raised when the verifier process receives a termination signal (e.g. SIGTERM)."""
+
+    def __init__(self, signum: int) -> None:
+        try:
+            name = signal.Signals(signum).name
+        except ValueError:
+            name = f"SIG{signum}"
+        self.signum = signum
+        self.signal_name = name
+        super().__init__(f"received {name} ({signum})")
+
+
 def _publish_directory(output: Path, artifacts: Mapping[str, bytes]) -> None:
     output = output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -4112,8 +4129,8 @@ def _publish_directory(output: Path, artifacts: Mapping[str, bytes]) -> None:
                 else []
             )
             live_progress_is_publishable = bool(existing_files) and all(
-                path.relative_to(output).as_posix() == "progress.jsonl"
-                and artifacts.get("progress.jsonl") == path.read_bytes()
+                (rel := path.relative_to(output).as_posix()) in LIVE_STREAM_ARTIFACTS
+                and artifacts.get(rel) == path.read_bytes()
                 for path in existing_files
             )
             if not output.is_dir() or (
@@ -4859,6 +4876,8 @@ __all__ = [
     "resolve_suite_profile",
     "CaseManifestSummary",
     "CaseProtocolError",
+    "LIVE_STREAM_ARTIFACTS",
+    "TerminationRequested",
     "case_seed",
     "case_shard",
     "compute_case_evaluation",
