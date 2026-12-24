@@ -4058,6 +4058,32 @@ def _write_bytes(path: Path, payload: bytes) -> None:
     path.chmod(0o644)
 
 
+def _copy_artifact_file(source: Path, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with source.open("rb") as reader, destination.open("wb") as writer:
+        shutil.copyfileobj(reader, writer, length=64 * 1024)
+        writer.flush()
+        os.fsync(writer.fileno())
+    destination.chmod(0o644)
+
+
+def _artifact_matches_file(payload: bytes | Path | None, path: Path) -> bool:
+    if payload is None:
+        return False
+    if isinstance(payload, Path):
+        if not payload.is_file() or payload.stat().st_size != path.stat().st_size:
+            return False
+        with payload.open("rb") as left, path.open("rb") as right:
+            while True:
+                left_chunk = left.read(64 * 1024)
+                right_chunk = right.read(64 * 1024)
+                if left_chunk != right_chunk:
+                    return False
+                if not left_chunk:
+                    return True
+    return payload == path.read_bytes()
+
+
 def _junit_bytes(events: Sequence[Mapping[str, Any]]) -> bytes:
     root = ET.Element("testsuites")
     by_tier = {
@@ -4090,13 +4116,18 @@ def _fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def _publish_directory(output: Path, artifacts: Mapping[str, bytes]) -> None:
+def _publish_directory(
+    output: Path, artifacts: Mapping[str, bytes | Path]
+) -> None:
     output = output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=f".{output.name}.run-", dir=output.parent))
     try:
         for relative, payload in artifacts.items():
-            _write_bytes(stage / relative, payload)
+            if isinstance(payload, Path):
+                _copy_artifact_file(payload, stage / relative)
+            else:
+                _write_bytes(stage / relative, payload)
         for directory in sorted(
             {path.parent for path in stage.rglob("*") if path.is_file()},
             key=lambda item: len(item.parts),
@@ -4113,7 +4144,7 @@ def _publish_directory(output: Path, artifacts: Mapping[str, bytes]) -> None:
             )
             live_progress_is_publishable = bool(existing_files) and all(
                 path.relative_to(output).as_posix() == "progress.jsonl"
-                and artifacts.get("progress.jsonl") == path.read_bytes()
+                and _artifact_matches_file(artifacts.get("progress.jsonl"), path)
                 for path in existing_files
             )
             if not output.is_dir() or (
@@ -4166,11 +4197,11 @@ def publish_case_evaluation(
     result_set: Mapping[str, Any],
     evaluation: Mapping[str, Any],
     events: Sequence[Mapping[str, Any]],
-    extra_artifacts: Mapping[str, bytes] | None = None,
+    extra_artifacts: Mapping[str, bytes | Path] | None = None,
 ) -> None:
     """Atomically publish a valid run without identity receipts."""
 
-    artifacts: dict[str, bytes] = {
+    artifacts: dict[str, bytes | Path] = {
         "case-manifest.json": canonical_json_bytes(manifest),
         "case-results.json": canonical_json_bytes(result_set),
         "eval.json": canonical_json_bytes(evaluation),
@@ -4192,7 +4223,14 @@ def publish_case_evaluation(
             }
         ):
             raise CaseProtocolError(f"unsafe publication artifact path: {name!r}")
-        artifacts[name] = bytes(payload)
+        if isinstance(payload, Path):
+            if not payload.is_file():
+                raise CaseProtocolError(
+                    f"missing publication artifact file: {name!r}"
+                )
+            artifacts[name] = payload
+        else:
+            artifacts[name] = bytes(payload)
     _publish_directory(Path(output), artifacts)
 
 
@@ -4203,7 +4241,7 @@ def publish_invalid_run(
     manifest: Mapping[str, Any] | None = None,
     case_ids: Sequence[str] | None = None,
     seed: int = 0,
-    extra_artifacts: Mapping[str, bytes] | None = None,
+    extra_artifacts: Mapping[str, bytes | Path] | None = None,
 ) -> None:
     """Atomically publish a non-scorable run: full diagnosis, no reward.
 
@@ -4292,7 +4330,7 @@ def publish_invalid_run(
             selected_cases, result_set["results"], strict=True
         )
     ]
-    artifacts = {
+    artifacts: dict[str, bytes | Path] = {
         **(
             {"case-manifest.json": canonical_json_bytes(manifest)}
             if manifest is not None
@@ -4318,7 +4356,14 @@ def publish_invalid_run(
             }
         ):
             raise CaseProtocolError(f"unsafe publication artifact path: {name!r}")
-        artifacts[name] = bytes(payload)
+        if isinstance(payload, Path):
+            if not payload.is_file():
+                raise CaseProtocolError(
+                    f"missing publication artifact file: {name!r}"
+                )
+            artifacts[name] = payload
+        else:
+            artifacts[name] = bytes(payload)
     _publish_directory(Path(output), artifacts)
 
 
