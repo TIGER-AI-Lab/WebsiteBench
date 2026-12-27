@@ -129,8 +129,9 @@ class Download(unittest.TestCase):
         self.assertIn("OK sample", out)
         self.assertIn("/sample --agent oracle", out)
         task = self.output / "sample"
-        self.assertEqual((task / "tests/test.sh").stat().st_mode & 0o777, 0o755)
-        self.assertEqual((task / "task.toml").stat().st_mode & 0o777, 0o644)
+        if os.name != "nt":
+            self.assertEqual((task / "tests/test.sh").stat().st_mode & 0o777, 0o755)
+            self.assertEqual((task / "task.toml").stat().st_mode & 0o777, 0o644)
         self.assertEqual([p.name for p in self.root.iterdir()], ["local-tasks"])
 
     def test_failed_download_installs_nothing(self):
@@ -249,7 +250,7 @@ class Sources(unittest.TestCase):
         reference = (
             f"websitebench/medium@sha256:{INDEX['tasks']['medium']['content_hash']}"
         )
-        self.assertTrue(command[0].endswith("harbor"))
+        self.assertEqual(Path(command[0]).stem.lower(), "harbor")
         self.assertEqual(command[1:4], ["download", reference, "--export"])
         self.assertEqual(command[-2:], ["--output-dir", str(self.staging)])
 
@@ -257,7 +258,7 @@ class Sources(unittest.TestCase):
         with mock.patch.object(download.subprocess, "run") as run:
             fetched = download.fetch_hf(INDEX, ["medium"], self.staging, None)
         command = run.call_args.args[0]
-        self.assertTrue(command[0].endswith("hf"))
+        self.assertEqual(Path(command[0]).stem.lower(), "hf")
         self.assertEqual(command[1:3], ["download", INDEX["hf_dataset"]])
         self.assertIn(INDEX["hf_revision"], command)
         self.assertEqual(command[-2:], ["--include", "tasks/medium/**"])
@@ -330,7 +331,10 @@ class Commands(unittest.TestCase):
     def test_path_symlink_to_environment_command_uses_plain_name(self):
         pinned = make_executable(self.scripts, "harbor")
         self.other.mkdir()
-        (self.other / "harbor").symlink_to(pinned)
+        try:
+            (self.other / "harbor").symlink_to(pinned)
+        except OSError:
+            self.skipTest("symbolic links require elevated privileges on this platform")
         self.assertEqual(cli.harbor_command(), "harbor")
 
     def test_uv_tool_uses_plain_name_even_without_matching_path(self):
