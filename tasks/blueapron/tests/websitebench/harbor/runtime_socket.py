@@ -16,7 +16,7 @@ def owns_tcp_listener(pid: int, port: int, parent_pid: int) -> bool:
         for entry in (process / 'fd').iterdir():
             try:
                 target = os.readlink(entry)
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
                 continue
             if target.startswith('socket:[') and target.endswith(']'):
                 sockets.add(target[8:-1])
@@ -34,7 +34,7 @@ def owns_tcp_listener(pid: int, port: int, parent_pid: int) -> bool:
                         and fields[9] in sockets):
                     return True
         return False
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return False
 
 
