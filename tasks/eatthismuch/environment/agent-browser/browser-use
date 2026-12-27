@@ -61,10 +61,16 @@ def _prepare_screenshot(arguments: list[str]) -> tuple[list[str], Path | None, P
 
     local_path: Path | None = None
     path_index: int | None = None
+    path_equals_flag = False
     for index in range(command_index + 1, len(forwarded)):
         if forwarded[index] == "--path" and index + 1 < len(forwarded):
             path_index = index + 1
             local_path = Path(forwarded[path_index])
+            break
+        if forwarded[index].startswith("--path="):
+            path_index = index
+            local_path = Path(forwarded[index].partition("=")[2])
+            path_equals_flag = True
             break
         if not forwarded[index].startswith("-"):
             path_index = index
@@ -77,7 +83,9 @@ def _prepare_screenshot(arguments: list[str]) -> tuple[list[str], Path | None, P
 
     shared_path = SHARED_ROOT / f"screenshot-{uuid.uuid4().hex}.png"
     assert path_index is not None
-    forwarded[path_index] = str(shared_path)
+    forwarded[path_index] = (
+        f"--path={shared_path}" if path_equals_flag else str(shared_path)
+    )
     return forwarded, local_path, shared_path
 
 
