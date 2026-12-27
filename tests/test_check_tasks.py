@@ -247,6 +247,55 @@ class NativeTaskChecks(unittest.TestCase):
             )
         )
 
+    def test_compose_rejects_volume_env_file_and_null_dockerfile_escapes(self):
+        compose = self.task / "environment/docker-compose.yaml"
+        original = compose.read_text(encoding="utf-8")
+
+        compose.write_text(
+            original.replace(
+                "  main: {}",
+                "  main:\n    volumes:\n      - ../../host:/mnt/host:ro",
+            ),
+            encoding="utf-8",
+        )
+        self.assertTrue(
+            any("escapes" in e for e in checks.check_task(self.task, code_only=True))
+        )
+
+        compose.write_text(
+            original.replace(
+                "  main: {}",
+                "  main:\n    env_file:\n      - ../../../.env",
+            ),
+            encoding="utf-8",
+        )
+        self.assertTrue(
+            any("escapes" in e for e in checks.check_task(self.task, code_only=True))
+        )
+
+        errors = checks.check_compose(
+            self.task / "environment",
+            {"services": {"main": {"build": {"dockerfile": None}}}},
+            code_only=True,
+        )
+        self.assertTrue(any("Dockerfile" in e for e in errors))
+
+    def test_malformed_evaluation_contract_and_crlf_lfs_pointer_handled(self):
+        (self.task / "tests/evaluation-contract.json").write_text(
+            "[]", encoding="utf-8"
+        )
+        errors = checks.check_task(self.task, code_only=True)
+        self.assertTrue(any("evaluation-contract.json" in e for e in errors))
+
+        (self.task / "task.toml").write_bytes(
+            b"version https://git-lfs.github.com/spec/v1\r\noid sha256:"
+            + b"a" * 64
+            + b"\r\nsize 100\r\n"
+        )
+        self.assertTrue(
+            any("Git LFS pointer" in e for e in checks.check_task(self.task))
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

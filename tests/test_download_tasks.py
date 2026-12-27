@@ -6,6 +6,7 @@ import contextlib
 import importlib.metadata
 import io
 import json
+import os
 import shutil
 import tarfile
 import tempfile
@@ -58,8 +59,11 @@ class DownloadTasks(unittest.TestCase):
 
     def test_modes_are_restored_from_the_index(self):
         download.restore_modes(self.task, self.entry["executables"])
-        self.assertEqual((self.task / "tests/test.sh").stat().st_mode & 0o777, 0o755)
-        self.assertEqual((self.task / "task.toml").stat().st_mode & 0o777, 0o644)
+        if os.name != "nt":
+            self.assertEqual(
+                (self.task / "tests/test.sh").stat().st_mode & 0o777, 0o755
+            )
+            self.assertEqual((self.task / "task.toml").stat().st_mode & 0o777, 0o644)
 
     def test_missing_executable_is_rejected(self):
         with self.assertRaises(ValueError):
@@ -70,9 +74,10 @@ class DownloadTasks(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             download.install(self.index, ["sample"], self.fetched, output, force=False)
         self.assertTrue((output / "sample/task.toml").is_file())
-        self.assertEqual(
-            (output / "sample/solution/solve.sh").stat().st_mode & 0o777, 0o755
-        )
+        if os.name != "nt":
+            self.assertEqual(
+                (output / "sample/solution/solve.sh").stat().st_mode & 0o777, 0o755
+            )
 
     def test_modified_file_is_not_installed(self):
         (self.task / "instruction.md").write_text("Something else.\n")
@@ -100,6 +105,29 @@ class DownloadTasks(unittest.TestCase):
         self.assertFalse((self.task / "environment/media.tar").exists())
         download.restore_modes(self.task, entry["executables"])
         download.verify_task(self.task, entry)
+
+    def test_packed_directory_rejects_traversal_and_symlinks(self):
+        with self.assertRaises(ValueError):
+            download.unpack_dirs(self.task, ["../outside"])
+        victim = self.root / "victim"
+        victim.mkdir()
+        payload = self.root / "pwn.txt"
+        payload.write_text("pwn\n", encoding="utf-8")
+        archive = self.task / "environment/media.tar"
+        with tarfile.open(archive, "w") as tar:
+            tar.add(payload, arcname="pwn.txt")
+        link = self.task / "environment/media"
+        try:
+            link.symlink_to(victim, target_is_directory=True)
+        except OSError:
+            self.skipTest("symbolic links require elevated privileges on this platform")
+        with self.assertRaises(ValueError):
+            download.unpack_dirs(self.task, ["environment/media"])
+        self.assertFalse((victim / "pwn.txt").exists())
+
+    def test_restore_modes_rejects_traversal_executable(self):
+        with self.assertRaises(ValueError):
+            download.restore_modes(self.task, ["../escape.sh"])
 
 
 class ReleaseIndex(unittest.TestCase):

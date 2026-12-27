@@ -81,6 +81,8 @@ def harbor_command() -> str:
         on_path is not None and Path(on_path).resolve() == Path(pinned).resolve()
     ):
         return "harbor"
+    if os.name == "nt":
+        return subprocess.list2cmdline([pinned])
     return shlex.quote(pinned)
 
 

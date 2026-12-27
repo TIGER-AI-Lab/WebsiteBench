@@ -115,12 +115,17 @@ _SECCOMP_NOTIF_SIZE = struct.calcsize(_SECCOMP_NOTIF_FORMAT)
 _SECCOMP_RESP_SIZE = struct.calcsize(_SECCOMP_RESP_FORMAT)
 
 
+def _iow(kind: int, number: int, size: int) -> int:
+    return (1 << 30) | (size << 16) | (kind << 8) | number
+
+
 def _iowr(kind: int, number: int, size: int) -> int:
     return (3 << 30) | (size << 16) | (kind << 8) | number
 
 
 _SECCOMP_IOCTL_NOTIF_RECV = _iowr(ord("!"), 0, _SECCOMP_NOTIF_SIZE)
 _SECCOMP_IOCTL_NOTIF_SEND = _iowr(ord("!"), 1, _SECCOMP_RESP_SIZE)
+_SECCOMP_IOCTL_NOTIF_ID_VALID = _iow(ord("!"), 2, 8)
 
 
 def _architecture() -> tuple[int, int, int, int, tuple[int, ...]]:
@@ -146,8 +151,10 @@ def _architecture() -> tuple[int, int, int, int, tuple[int, ...]]:
                 69,
                 70,
                 71,
+                101,
                 109,
                 112,
+                220,
                 240,
                 241,
                 242,
@@ -160,11 +167,18 @@ def _architecture() -> tuple[int, int, int, int, tuple[int, ...]]:
                 253,
                 254,
                 255,
+                272,
                 294,
                 298,
                 300,
                 301,
+                308,
+                310,
+                311,
+                424,
                 425,
+                434,
+                438,
                 73,
             ),
         )
@@ -175,7 +189,29 @@ def _architecture() -> tuple[int, int, int, int, tuple[int, ...]]:
             25,
             277,
             tuple(range(180, 198))
-            + (26, 27, 28, 32, 154, 157, 217, 218, 219, 241, 262, 263, 425),
+            + (
+                26,
+                27,
+                28,
+                32,
+                97,
+                117,
+                154,
+                157,
+                217,
+                218,
+                219,
+                241,
+                262,
+                263,
+                268,
+                270,
+                271,
+                424,
+                425,
+                434,
+                438,
+            ),
         )
     raise OSError(errno.ENOTSUP, f"unsupported verifier architecture: {machine}")
 
@@ -249,7 +285,7 @@ def sandbox_preflight() -> dict[str, object]:
 def _landlock(
     root: Path,
     data: Path,
-    bind_port: int,
+    bind_port: int | None,
     connect_ports: set[int],
     read_paths: Sequence[Path] = (),
 ) -> None:
@@ -322,13 +358,14 @@ def _landlock(
             add_path(path, LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE)
         add_path(data, handled_fs)
 
-        for access, port in (
-            (LANDLOCK_ACCESS_NET_BIND_TCP, bind_port),
-            *(
-                (LANDLOCK_ACCESS_NET_CONNECT_TCP, port)
-                for port in sorted(connect_ports)
-            ),
-        ):
+        net_rules: list[tuple[int, int]] = []
+        if bind_port is not None:
+            net_rules.append((LANDLOCK_ACCESS_NET_BIND_TCP, bind_port))
+        net_rules.extend(
+            (LANDLOCK_ACCESS_NET_CONNECT_TCP, port)
+            for port in sorted(connect_ports)
+        )
+        for access, port in net_rules:
             rule = _NetPortAttr(access, port)
             if (
                 libc.syscall(
@@ -350,10 +387,14 @@ def _landlock(
         os.close(ruleset_fd)
 
 
-def _seccomp() -> int:
-    """Install the filter and return its user-notification listener."""
+def _build_seccomp_instructions(
+    audit_arch: int,
+    socket_syscall: int,
+    fcntl_syscall: int,
+    denied: Sequence[int],
+) -> list[tuple[int, int, int, int]]:
+    """Build the classic BPF seccomp program for sandboxed candidate runtimes."""
 
-    audit_arch, socket_syscall, fcntl_syscall, seccomp_syscall, denied = _architecture()
     instructions: list[tuple[int, int, int, int]] = [
         (BPF_LD_W_ABS, 0, 0, 4),
         (BPF_JMP_JEQ_K, 1, 0, audit_arch),
@@ -367,19 +408,25 @@ def _seccomp() -> int:
                 (BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | errno.EPERM),
             ]
         )
-    # Force clone3 callers onto the inspectable clone/fork fallback, then deny
-    # only process-style clone(SIGCHLD). Thread creation has a zero exit-signal
-    # byte and remains available to ASGI runtimes.
+    # Force clone3 callers onto the inspectable clone fallback, then permit
+    # only in-process threads (CLONE_THREAD | CLONE_VM, no CLONE_NEW* bits,
+    # zero exit signal byte, and zero upper 32-bit flags).
     clone_syscall = 56 if audit_arch == 0xC000003E else 220
     instructions.extend(
         [
             (BPF_JMP_JEQ_K, 0, 1, 435),
             (BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | errno.ENOSYS),
             (BPF_LD_W_ABS, 0, 0, 0),
-            (BPF_JMP_JEQ_K, 0, 4, clone_syscall),
+            (BPF_JMP_JEQ_K, 0, 11, clone_syscall),
+            (BPF_LD_W_ABS, 0, 0, 20),
+            (BPF_JMP_JEQ_K, 1, 0, 0),
+            (BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | errno.EPERM),
             (BPF_LD_W_ABS, 0, 0, 16),
-            (BPF_ALU_AND_K, 0, 0, 0xFF),
-            (BPF_JMP_JEQ_K, 0, 1, signal.SIGCHLD),
+            (BPF_ALU_AND_K, 0, 0, 0x00010100),
+            (BPF_JMP_JEQ_K, 1, 0, 0x00010100),
+            (BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | errno.EPERM),
+            (BPF_LD_W_ABS, 0, 0, 16),
+            (BPF_JMP_JSET_K, 0, 1, 0x7E0200FF),
             (BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | errno.EPERM),
             (BPF_LD_W_ABS, 0, 0, 0),
         ]
@@ -392,17 +439,20 @@ def _seccomp() -> int:
             ]
         )
     # Classic and OFD byte-range locks are executed by the trusted broker.
-    # The tracee is never continued after a pathname/fd check: another tracee
-    # thread could otherwise replace the descriptor between check and use.
+    # Reject non-zero upper 32 bits in fcntl(fd, cmd, arg) so cmd cannot be
+    # truncated across the BPF/broker boundary.
     brokered_fcntl_commands = (5, 6, 7, 36, 37, 38)
     instructions.extend(
         [
             (
                 BPF_JMP_JEQ_K,
                 0,
-                2 * len(brokered_fcntl_commands) + 2,
+                2 * len(brokered_fcntl_commands) + 5,
                 fcntl_syscall,
             ),
+            (BPF_LD_W_ABS, 0, 0, 28),
+            (BPF_JMP_JEQ_K, 1, 0, 0),
+            (BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | errno.EPERM),
             (BPF_LD_W_ABS, 0, 0, 24),
         ]
     )
@@ -414,10 +464,15 @@ def _seccomp() -> int:
             ]
         )
     instructions.append((BPF_LD_W_ABS, 0, 0, 0))
-    # socket(domain, type, protocol): permit only IPv4/IPv6 SOCK_STREAM.
+    # socket(domain, type, protocol): permit only IPv4/IPv6 TCP SOCK_STREAM
+    # (protocol 0 or IPPROTO_TCP=6) so Landlock TCP port rules cannot be
+    # bypassed with SCTP/MPTCP or other stream protocols.
     instructions.extend(
         [
-            (BPF_JMP_JEQ_K, 0, 8, socket_syscall),
+            (BPF_JMP_JEQ_K, 0, 18, socket_syscall),
+            (BPF_LD_W_ABS, 0, 0, 20),
+            (BPF_JMP_JEQ_K, 1, 0, 0),
+            (BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | errno.EPERM),
             (BPF_LD_W_ABS, 0, 0, 16),
             (BPF_JMP_JEQ_K, 2, 0, 2),
             (BPF_JMP_JEQ_K, 1, 0, 10),
@@ -426,8 +481,25 @@ def _seccomp() -> int:
             (BPF_ALU_AND_K, 0, 0, 0xF),
             (BPF_JMP_JEQ_K, 1, 0, 1),
             (BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | errno.EPERM),
+            (BPF_LD_W_ABS, 0, 0, 36),
+            (BPF_JMP_JEQ_K, 1, 0, 0),
+            (BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | errno.EPERM),
+            (BPF_LD_W_ABS, 0, 0, 32),
+            (BPF_JMP_JEQ_K, 2, 0, 0),
+            (BPF_JMP_JEQ_K, 1, 0, 6),
+            (BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | errno.EPERM),
             (BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW),
         ]
+    )
+    return instructions
+
+
+def _seccomp() -> int:
+    """Install the filter and return its user-notification listener."""
+
+    audit_arch, socket_syscall, fcntl_syscall, seccomp_syscall, denied = _architecture()
+    instructions = _build_seccomp_instructions(
+        audit_arch, socket_syscall, fcntl_syscall, denied
     )
     filters = (_SockFilter * len(instructions))(
         *(_SockFilter(*instruction) for instruction in instructions)
@@ -479,10 +551,22 @@ def _tracee_process_id(thread_id: int) -> int:
     raise OSError(errno.ESRCH, "cannot identify candidate process")
 
 
+def _assert_notif_valid(listener: int, identifier: int) -> None:
+    """Confirm the seccomp notification ID is still live (mitigates PID reuse)."""
+
+    payload = bytearray(struct.pack("=Q", identifier))
+    fcntl.ioctl(listener, _SECCOMP_IOCTL_NOTIF_ID_VALID, payload, True)
+
+
 def _capture_worker_file(pid: int, descriptor: int, data: Path) -> int:
     """Atomically capture a regular data-dir inode from a tracee descriptor."""
 
-    captured = os.open(f"/proc/{pid}/fd/{descriptor}", os.O_RDWR | os.O_CLOEXEC)
+    try:
+        captured = os.open(f"/proc/{pid}/fd/{descriptor}", os.O_RDWR | os.O_CLOEXEC)
+    except OSError as exc:
+        if exc.errno not in {errno.EACCES, errno.EROFS}:
+            raise
+        captured = os.open(f"/proc/{pid}/fd/{descriptor}", os.O_RDONLY | os.O_CLOEXEC)
     try:
         metadata = os.fstat(captured)
         if not stat.S_ISREG(metadata.st_mode):
@@ -559,12 +643,34 @@ def _broker_fcntl(
     argument: int,
     data: Path,
     locked_files: dict[tuple[int, int, int], int],
+    *,
+    listener: int | None = None,
+    identifier: int | None = None,
 ) -> int:
     """Execute a byte-range lock without continuing the untrusted syscall."""
+
+    translations = {
+        5: 36,  # F_GETLK -> F_OFD_GETLK
+        6: 37,  # F_SETLK -> F_OFD_SETLK
+        7: 37,  # F_SETLKW stays fail-fast so the broker cannot deadlock.
+        36: 36,
+        37: 37,
+        38: 37,
+    }
+    if command not in translations:
+        raise OSError(errno.EINVAL, "unsupported candidate fcntl lock command")
+    if argument < 0 or argument >= (1 << 63):
+        raise OSError(errno.EFAULT, "candidate fcntl argument address is invalid")
 
     process_id = _tracee_process_id(pid)
     _prune_closed_lock_files(process_id, locked_files)
     captured = _capture_worker_file(pid, descriptor, data)
+    if listener is not None and identifier is not None:
+        try:
+            _assert_notif_valid(listener, identifier)
+        except BaseException:
+            os.close(captured)
+            raise
     metadata = os.fstat(captured)
     key = (process_id, metadata.st_dev, metadata.st_ino)
     broker_descriptor = locked_files.get(key)
@@ -579,18 +685,12 @@ def _broker_fcntl(
     # F_SETLK callers do not own that output-only field, so normalize it when
     # translating the request.
     flock_value[24:28] = b"\0\0\0\0"
-    translations = {
-        5: 36,  # F_GETLK -> F_OFD_GETLK
-        6: 37,  # F_SETLK -> F_OFD_SETLK
-        7: 37,  # F_SETLKW stays fail-fast so the broker cannot deadlock.
-        36: 36,
-        37: 37,
-        38: 37,
-    }
     result = fcntl.fcntl(broker_descriptor, translations[command], bytes(flock_value))
     if command in {5, 36}:
         if not isinstance(result, bytes):
             raise OSError(errno.EIO, "candidate lock query returned no structure")
+        if listener is not None and identifier is not None:
+            _assert_notif_valid(listener, identifier)
         _write_tracee(pid, argument, result.ljust(32, b"\0")[:32])
     return 0
 
@@ -618,11 +718,16 @@ def _lock_broker(listener: int, data: Path) -> None:
                     int(unpacked[8]),
                     data,
                     locked_files,
+                    listener=listener,
+                    identifier=identifier,
                 )
                 error = 0
             except OSError as exc:
                 value = 0
                 error = -(exc.errno or errno.EPERM)
+            except (KeyError, OverflowError, ValueError):
+                value = 0
+                error = -errno.EINVAL
             response = bytearray(
                 struct.pack(_SECCOMP_RESP_FORMAT, identifier, value, error, 0)
             )

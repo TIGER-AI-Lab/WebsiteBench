@@ -378,30 +378,40 @@ def _compile_environment(
     }
 
 
-def _install_socket_deny_filter() -> None:
-    """Deny sockets and process-group escape while allowing compiler children."""
+def _build_compiler_seccomp_instructions(
+    audit_arch: int, socket_syscall: int
+) -> list[tuple[int, int, int, int]]:
+    """Build the classic BPF filter for offline candidate compilation."""
 
-    (
-        audit_arch,
-        socket_syscall,
-        _fcntl_syscall,
-        seccomp_syscall,
-        _denied,
-    ) = sandbox._architecture()
-    escape_syscalls = (109, 112) if audit_arch == 0xC000003E else (154, 157)
+    escape_syscalls = (
+        (101, 109, 112, 272, 308, 310, 311, 424, 425, 434, 438)
+        if audit_arch == 0xC000003E
+        else (97, 117, 154, 157, 268, 270, 271, 424, 425, 434, 438)
+    )
     instructions = [
         (sandbox.BPF_LD_W_ABS, 0, 0, 4),
         (sandbox.BPF_JMP_JEQ_K, 1, 0, audit_arch),
         (sandbox.BPF_RET_K, 0, 0, sandbox.SECCOMP_RET_KILL_PROCESS),
         (sandbox.BPF_LD_W_ABS, 0, 0, 0),
-        (sandbox.BPF_JMP_JEQ_K, 0, 1, socket_syscall),
-        (
-            sandbox.BPF_RET_K,
-            0,
-            0,
-            sandbox.SECCOMP_RET_ERRNO | errno.EPERM,
-        ),
     ]
+    if audit_arch == 0xC000003E:
+        instructions.extend(
+            [
+                (sandbox.BPF_JMP_JSET_K, 0, 1, 0x40000000),
+                (sandbox.BPF_RET_K, 0, 0, sandbox.SECCOMP_RET_ERRNO | errno.EPERM),
+            ]
+        )
+    instructions.extend(
+        [
+            (sandbox.BPF_JMP_JEQ_K, 0, 1, socket_syscall),
+            (
+                sandbox.BPF_RET_K,
+                0,
+                0,
+                sandbox.SECCOMP_RET_ERRNO | errno.EPERM,
+            ),
+        ]
+    )
     for syscall_number in escape_syscalls:
         instructions.extend(
             [
@@ -415,6 +425,20 @@ def _install_socket_deny_filter() -> None:
             ]
         )
     instructions.append((sandbox.BPF_RET_K, 0, 0, sandbox.SECCOMP_RET_ALLOW))
+    return instructions
+
+
+def _install_socket_deny_filter() -> None:
+    """Deny sockets and process-group escape while allowing compiler children."""
+
+    (
+        audit_arch,
+        socket_syscall,
+        _fcntl_syscall,
+        seccomp_syscall,
+        _denied,
+    ) = sandbox._architecture()
+    instructions = _build_compiler_seccomp_instructions(audit_arch, socket_syscall)
     filters = (sandbox._SockFilter * len(instructions))(
         *(sandbox._SockFilter(*instruction) for instruction in instructions)
     )
@@ -448,7 +472,7 @@ def _compiler_preexec(
     # compilation. Landlock grants system toolchains read/execute access and
     # grants no TCP bind/connect ports. It also withholds shared filesystem
     # socket locations such as /run and /tmp.
-    sandbox._landlock(build_root, data_root, 1, set())
+    sandbox._landlock(build_root, data_root, None, set())
     _install_socket_deny_filter()
 
 
@@ -682,7 +706,22 @@ def compile_candidate(
     if log.stat().st_size > MAX_LOG_BYTES:
         raise CompilerSandboxError("compiler log exceeded 256 MiB")
 
-    shutil.rmtree(data)
+    if data.is_symlink():
+        data.unlink()
+    elif data.is_dir():
+        try:
+            shutil.rmtree(data)
+        except OSError as exc:
+            raise CompilerSandboxError(
+                "compile.sh corrupted its private compile data directory"
+            ) from exc
+    elif data.exists():
+        try:
+            data.unlink()
+        except OSError as exc:
+            raise CompilerSandboxError(
+                "compile.sh replaced its private compile data directory"
+            ) from exc
     validate_artifact_tree(build)
     executable = build / EXECUTABLE_ENTRYPOINT
     try:
@@ -905,7 +944,28 @@ class ExecutableRuntime:
             if data not in log.parents:
                 raise CompilerSandboxError("runtime log must be inside DATA_DIR")
             log.parent.mkdir(parents=True, exist_ok=True)
-            self._log_handle = log.open("ab")
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            if hasattr(os, "O_NONBLOCK"):
+                flags |= os.O_NONBLOCK
+            try:
+                log_fd = os.open(log, flags, 0o600)
+            except OSError as exc:
+                raise CompilerSandboxError(
+                    "runtime log path is unsafe or unreadable"
+                ) from exc
+            try:
+                log_stat = os.fstat(log_fd)
+                if not stat.S_ISREG(log_stat.st_mode):
+                    raise CompilerSandboxError("runtime log must be a regular file")
+                if hasattr(os, "set_blocking"):
+                    os.set_blocking(log_fd, True)
+                self._log_handle = os.fdopen(log_fd, "ab")
+            except BaseException:
+                if self._log_handle is None:
+                    os.close(log_fd)
+                raise
         control_read_fd, control_write_fd = os.pipe()
         broker_read_fd, broker_write_fd = os.pipe()
         os.set_blocking(broker_read_fd, False)
@@ -1019,6 +1079,11 @@ class ExecutableRuntime:
             return probe.returncode == 0
 
     def ready(self, *, timeout: float = 30.0) -> bool:
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+
+        opener = urllib.request.build_opener(_NoRedirect())
         deadline = time.monotonic() + timeout
         urls = [f"http://127.0.0.1:{self.port}{path}" for path in HEALTH_PATHS]
         while time.monotonic() < deadline:
@@ -1027,13 +1092,15 @@ class ExecutableRuntime:
             for url in urls:
                 try:
                     request = urllib.request.Request(url, method="GET")
-                    with urllib.request.urlopen(request, timeout=0.5) as response:
+                    with opener.open(request, timeout=0.5) as response:
                         payload = response.read(4096)
                         if (
                             response.status == 200
                             and json.loads(payload) == HEALTH_BODY
                         ):
                             if not self._owns_health_listener():
+                                if self.process.poll() is not None:
+                                    return False
                                 raise RuntimeInfrastructureError(
                                     f"health endpoint on port {self.port} is not owned "
                                     "by the attested candidate; possible port collision"
@@ -1124,7 +1191,15 @@ def validate_runtime_lifecycle(
     first.start()
     healthy = first.ready(timeout=ready_timeout)
     graceful = first.stop(timeout=10.0)
-    sentinel_persisted = sentinel.read_text(encoding="ascii") == f"{seed}\n"
+    try:
+        sentinel_stat = sentinel.lstat()
+        sentinel_persisted = (
+            stat.S_ISREG(sentinel_stat.st_mode)
+            and sentinel_stat.st_size <= 64
+            and sentinel.read_text(encoding="ascii") == f"{seed}\n"
+        )
+    except OSError:
+        sentinel_persisted = False
     restarted = False
     if graceful:
         first.start()
